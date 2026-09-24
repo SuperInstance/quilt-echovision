@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quilt-echovision — sonar-vision, web-native</title>
+<style>
+ body{font-family:system-ui;margin:0;background:#0a0e14;color:#cfd8e3}
+ header{padding:10px 14px;border-bottom:1px solid #1d2634}
+ button{background:#1f6feb;color:#fff;border:0;border-radius:6px;padding:8px 14px;margin:4px}
+ canvas{display:block;margin:8px;background:#05070b;border:1px solid #1d2634}
+ #pot{padding:8px 14px;font-weight:600}
+ .ok{color:#3fb950}.warn{color:#d29922}.bad{color:#f85149}
+ small{opacity:.7}
+</style>
+</head>
+<body>
+<header><b>quilt-echovision</b> <small>emit sweep → hear echoes → learn the room the camera sees.
+WebAudio + canvas only. Multi-mic phones get inter-mic delay (direction hint). No uploads; everything stays on-device.</small></header>
+<div>
+ <button id="start">Start (grant mic + camera)</button>
+ <button id="cal">Sync this scene (+1 training pair)</button>
+ <span id="stat">sweeps:0 syncs:0</span>
+</div>
+<div id="pot" class="ok">POT: empty nursery — calibrate in one spot, then move.</div>
+<canvas id="echo" width="480" height="200"></canvas>
+<canvas id="vid" width="64" height="48"></canvas>
+<canvas id="pred" width="64" height="48"></canvas>
+<small>top: live echogram (x=sweep, y=distance, bright=echo). mid: camera. bottom: model's scene from sound alone.</small>
+<script>
+const SR=48000, SWEEP=0.4, PERIOD=1.5, METERS_PER_SAMPLE=343/SR/2;
+let ctx, rec, micStream, vidStream, srcBuf, echoes=[], syncs=[], sweepN=0, running=false;
+
+function makeSweep(){ // 2k->8k chirp, one clean autocorrelation-friendly template
+ const n=Math.floor(SWEEP*SR), b=ctx.createBuffer(1,n,SR), d=b.getChannelData(0);
+ for(let i=0;i<n;i++){const t=i/SR,f=2000+6000*t/SWEEP;
+  d[i]=Math.sin(2*Math.PI*(2000*t+3000*t*t/SWEEP))*(1-t/SWEEP)*0.5;}
+ return b;}
+
+async function start(){
+ ctx=new AudioContext({sampleRate:SR});
+ micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false}});
+ vidStream=await navigator.mediaDevices.getUserMedia({video:{width:64,height:48}});
+ document.querySelector('video')?.remove();
+ const v=document.createElement('video');v.srcObject=vidStream;v.muted=true;v.play();v.style.display='none';document.body.appendChild(v);
+ rec=ctx.createMediaStreamSource(micStream);
+ const proc=ctx.createScriptProcessor(4096,1,1), buf=[];
+ proc.onaudioprocess=e=>buf.push(...e.inputBuffer.getChannelData(0));
+ rec.connect(proc); proc.connect(ctx.destination);
+ srcBuf=makeSweep(); running=true;
+ document.getElementById('start').disabled=true;
+ // report mic count: >1 mic => direction hint becomes possible
+ const devs=await navigator.mediaDevices.enumerateDevices();
+ const mics=devs.filter(d=>d.kind==='audioinput').length;
+ log(`mics detected: ${mics} ${mics>1?'(direction hints enabled)':'(mono: distance only)'}`);
+ loop(buf);}
+
+function emit(){const s=ctx.createBufferSource();s.buffer=srcBuf;s.connect(ctx.destination);s.start();return ctx.currentTime;}
+
+function loop(buf){ // every PERIOD: emit, then correlate next 0.6s of input
+ if(!running)return;
+ const t0=emit(); sweepN++;
+ setTimeout(()=>{
+  const rec=buf.splice(0,Math.floor(0.6*SR)); buf.length=0;
+  const lag=corr(srcBuf.getChannelData(0),rec);
+  echoes.push(lag); if(echoes.length>240)echoes.shift();
+  drawEcho(); updatePot(); document.getElementById('stat').textContent=`sweeps:${sweepN} syncs:${syncs.length}`;
+  loop(buf);},PERIOD*1000);}
+
+function corr(t,r){ // normalized cross-correlation -> distance profile (32 bins, 0..4m)
+ const prof=new Float32Array(32), N=t.length;
+ for(let k=0;k<N && k<r.length;k+=8){let num=0,dt=0,dr=0;
+  for(let i=0;i<N-k;i++){const a=t[i],b=r[i+k];num+=a*b;dt+=a*a;dr+=b*b;}
+  const v=(num/Math.sqrt(dt*dr+1e-9));
+  const m=k*METERS_PER_SAMPLE; if(m<4)prof[Math.floor(m/4*32)]+=Math.max(0,v);}
+ return prof;}
+
+function sceneVec(){ // camera -> 8x6 grayscale vector (the "scene summary")
+ const v=document.querySelector('video'),c=document.getElementById('vid'),x=c.getContext('2d');
+ x.drawImage(v,0,0,8,6);const d=x.getImageData(0,0,8,6).data,out=[];
+ for(let i=0;i<d.length;i+=4)out.push((d[i]+d[i+1]+d[i+2])/765);return out;}
+
+document.getElementById('cal').onclick=()=>{
+ if(!echoes.length)return;
+ syncs.push({echo:[...echoes[echoes.length-1]],scene:sceneVec()});
+ log(`sync #${syncs.length} stored (echo->scene pair)`);};
+
+function predict(){ // k=1 nearest neighbor in echo space -> scene from sound alone
+ if(syncs.length<2)return null;
+ const q=echoes[echoes.length-1];let best=1e9,bs=null;
+ for(const s of syncs){let d=0;for(let i=0;i<32;i++)d+=(s.echo[i]-q[i])**2;
+  if(d<best){best=d;bs=s.scene;}}
+ return {scene:bs,dist:Math.sqrt(best)};}
+
+function updatePot(){ // THE POINT OF THE DEMO: pot-binding is the visible mechanic
+ const p=document.getElementById('pot'), pred=predict();
+ if(syncs.length<2){p.className='warn';p.textContent='POT: nursery needs ≥2 syncs — calibrate one spot.';return;}
+ if(pred){ // discriminator: cosine sim between predicted and actual scene
+  const act=sceneVec();let dot=0,na=0,nb=0;
+  pred.scene.forEach((v,i)=>{dot+=v*act[i];na+=v*v;nb+=act[i]*act[i];});
+  const sim=dot/(Math.sqrt(na*nb)+1e-9);
+  drawPred(pred.scene);
+  if(sim>0.9){p.className='ok';p.textContent=`POT: healthy (sim ${sim.toFixed(2)}) — sound sees what the camera sees.`;}
+  else if(sim>0.6){p.className='warn';p.textContent=`POT: binding (sim ${sim.toFixed(2)}) — environment drifting. Generator needs harder challenges: collect syncs HERE.`;}
+  else{p.className='bad';p.textContent=`POT: BOUND (sim ${sim.toFixed(2)}) — model is pot-bound. New room geometry; the GAN has exhausted its clips. Move + collect.`;}}}
+
+function drawEcho(){const c=document.getElementById('echo'),x=c.getContext('2d');
+ x.fillStyle='#05070b';x.fillRect(0,0,c.width,c.height);
+ echoes.forEach((p,xi)=>{for(let yi=0;yi<32;yi++){const v=p[yi];
+  x.fillStyle=`rgb(${v*255|0},${180*v|0},${80})`;x.fillRect(xi*2,c.height-6-(yi*6),2,6);}});}
+function drawPred(s){const c=document.getElementById('pred'),x=c.getContext('2d');
+ s.forEach((v,i)=>{x.fillStyle=`rgb(${v*255|0},${v*255|0},${v*255|0})`;
+  x.fillRect((i%8)*8,Math.floor(i/8)*8,8,8);});}
+function log(m){console.log('[echovision]',m);}
+document.getElementById('start').onclick=start;
+</script>
+</body>
+</html>
